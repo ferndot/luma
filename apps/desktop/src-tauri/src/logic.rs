@@ -1,11 +1,13 @@
 //! Tauri-free state and command logic, so it can be unit-tested without a window.
 use luma_core::effects::{Effect, SequenceStep, builtin_effects};
 use luma_engine::{LightSpec, Placed, Sequence, Show, Step};
+use luma_lepro::{cloud, light::Hub, protocol::is_b_series};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +49,18 @@ pub struct AppState {
     pub effects: Vec<NamedEffect>,
     /// The effect currently playing, if one was started.
     pub active_effect: Option<String>,
+    /// The Lepro cloud connection, once logged in this run. Lamps on it are in `known`.
+    pub lepro: Option<Arc<Hub>>,
+    /// Lepro login details last used; the password is never saved.
+    pub lepro_settings: LeproSettings,
+}
+
+/// Lepro account details that are remembered between runs (the password is not).
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct LeproSettings {
+    pub account: String,
+    pub region: String,
 }
 
 /// An effect in the library, with the id the sidebar and sequences refer to it by.
@@ -63,9 +77,9 @@ pub struct NamedEffect {
 pub struct Saved {
     pub lights: Vec<String>,
     pub subnets: Vec<String>,
-    pub api_key: Option<String>,
     pub groups: Vec<Group>,
     pub effects: Vec<NamedEffect>,
+    pub lepro: LeproSettings,
 }
 
 /// A named set of lights, stored by device id so it survives IP changes.
@@ -85,6 +99,14 @@ pub struct GroupView {
     pub name: String,
     pub members: Vec<String>,
     pub positions: BTreeMap<String, [f32; 2]>,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct LeproView {
+    pub connected: bool,
+    pub settings: LeproSettings,
+    /// A password for this account is in the credential store.
+    pub password_saved: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -111,6 +133,7 @@ pub struct StateView {
     /// Id of the effect playing, if one is.
     pub active_effect: Option<String>,
     pub status: String,
+    pub lepro: LeproView,
     pub preview: Vec<[u8; 3]>,
     /// Room spot of each preview segment, in the same order.
     pub positions: Vec<[f32; 2]>,
@@ -303,11 +326,11 @@ pub fn load_saved(path: &Path) -> Saved {
 pub fn save_state(state: &AppState) {
     let Some(path) = &state.store_path else { return };
     let saved = Saved {
-        lights: state.known.iter().map(|l| l.ip.clone()).collect(),
+        lights: state.known.iter().filter(|l| !l.cloud).map(|l| l.ip.clone()).collect(),
         subnets: state.custom_subnets.clone(),
-        api_key: state.api_key.clone(),
         groups: state.groups.clone(),
         effects: state.effects.clone(),
+        lepro: state.lepro_settings.clone(),
     };
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
@@ -441,7 +464,47 @@ pub fn start_group(state: &mut AppState, id: &str) -> Result<(), String> {
         return Err("The show is already running".into());
     }
     let placed = scene_order(state, id)?;
-    state.show.start(placed)
+    state.show.start(placed, state.lepro.clone())
+}
+
+/// Logs in to Lepro, lists the account's B-series lamps as lights, and keeps the connection for shows.
+/// Returns how many lamps were added or refreshed.
+pub fn lepro_login(state: &mut AppState, account: &str, password: &str, region: &str) -> Result<usize, String> {
+    let cert_dir = state
+        .store_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|dir| dir.join("lepro-certs"))
+        .unwrap_or_else(|| PathBuf::from("lepro-certs"));
+    let stored = crate::secrets::lepro_password(account);
+    let password = if password.is_empty() {
+        crate::secrets::get(&stored).ok_or_else(|| "Enter your Lepro password".to_string())?
+    } else {
+        password.to_string()
+    };
+    let session = cloud::login(account, &password, region)?;
+    cloud::fetch_certs(&session, &cert_dir)?;
+    let devices = cloud::devices(&session)?;
+    let hub = Hub::connect(&session, account, &cert_dir)?;
+    let lamps: Vec<&cloud::Device> = devices.iter().filter(|d| is_b_series(&d.series)).collect();
+    for d in &lamps {
+        state.cloud_names.insert(d.did.clone(), d.name.clone());
+        let spec = luma_engine::cloud_spec(&d.did, &d.series);
+        match state.known.iter_mut().find(|l| l.id == spec.id) {
+            Some(known) => *known = spec,
+            None => {
+                state.selected.insert(spec.ip.clone());
+                state.known.push(spec);
+            }
+        }
+    }
+    state.lepro = Some(Arc::new(hub));
+    state.lepro_settings = LeproSettings { account: account.into(), region: region.into() };
+    if let Err(e) = crate::secrets::set(&crate::secrets::lepro_password(account), &password) {
+        eprintln!("{e}");
+    }
+    save_state(state);
+    Ok(lamps.len())
 }
 
 /// A press on a light. Holds the pressed light on its color and remembers how every group member was,
@@ -456,10 +519,12 @@ pub struct Session {
 fn end_session(state: &mut AppState) {
     if let Some(session) = state.session.take() {
         session.lit.end();
+        let lepro = state.lepro.clone();
         // All members at once: each one waits on its own razer settle time and network reply.
         std::thread::scope(|s| {
             for (spec, prior) in &session.members {
-                s.spawn(move || luma_engine::restore(spec, *prior));
+                let lepro = lepro.clone();
+                s.spawn(move || luma_engine::restore(spec, *prior, lepro.as_deref()));
             }
         });
     }
@@ -480,19 +545,22 @@ pub fn light_device(state: &mut AppState, group: &str, id: &str, color: [u8; 3])
 
     // Finish the previous press first so the states read below are the real ones.
     end_session(state);
-    let ips: Vec<String> = specs.iter().map(|l| l.ip.clone()).collect();
+    // Cloud lamps have no LAN state to read; their prior state stays unknown.
+    let ips: Vec<String> = specs.iter().filter(|l| !l.cloud).map(|l| l.ip.clone()).collect();
     let priors = luma_engine::statuses(&ips, Duration::from_millis(400)).unwrap_or_default();
     let members: Vec<(LightSpec, Option<(bool, (u8, u8, u8))>)> =
         specs.into_iter().map(|l| {
             let prior = priors.get(&l.ip).copied();
             (l, prior)
         }).collect();
+    let lepro = state.lepro.clone();
     std::thread::scope(|s| {
         for (spec, _) in members.iter().filter(|(l, _)| l.id != id) {
-            s.spawn(move || luma_engine::off(spec));
+            let lepro = lepro.clone();
+            s.spawn(move || luma_engine::off(spec, lepro.as_deref()));
         }
     });
-    let lit = luma_engine::light_up(lit_spec, (color[0], color[1], color[2]));
+    let lit = luma_engine::light_up(lit_spec, (color[0], color[1], color[2]), lepro);
     state.session = Some(Session { id: id.to_string(), members, lit });
     Ok(())
 }
@@ -509,12 +577,14 @@ pub fn delete_group(state: &mut AppState, id: &str) {
 }
 
 /// Stores the Govee API key (empty clears it) and fetches device names with it.
-pub fn set_api_key(state: &mut AppState, key: &str) {
+pub fn set_api_key(state: &mut AppState, key: &str) -> Result<(), String> {
     let key = key.trim();
+    crate::secrets::set(crate::secrets::GOVEE_KEY, key)?;
     state.api_key = (!key.is_empty()).then(|| key.to_string());
     state.cloud_names.clear();
     state.key_status.clear();
     begin_name_fetch(state);
+    Ok(())
 }
 
 /// Fetches device names from the Govee cloud in the background, if a key is set.
@@ -601,7 +671,7 @@ pub fn start(state: &AppState) -> Result<(), String> {
         .enumerate()
         .map(|(i, spec)| Placed { spec, at: ((i as f32 + 0.5) / n, 0.5) })
         .collect();
-    state.show.start(placed)
+    state.show.start(placed, state.lepro.clone())
 }
 
 pub fn stop(state: &AppState) {
@@ -622,6 +692,9 @@ pub fn view(state: &AppState) -> StateView {
     };
     let preview = state.show.preview.lock().map(|p| p.iter().map(|&(r, g, b)| [r, g, b]).collect()).unwrap_or_default();
     let positions = state.show.positions.lock().map(|p| p.iter().map(|&(x, y)| [x, y]).collect()).unwrap_or_default();
+    let password_saved = !state.lepro_settings.account.is_empty()
+        && crate::secrets::get(&crate::secrets::lepro_password(&state.lepro_settings.account)).is_some();
+    let lepro = LeproView { connected: state.lepro.is_some(), settings: state.lepro_settings.clone(), password_saved };
     let lights = state
         .known
         .iter()
@@ -655,6 +728,7 @@ pub fn view(state: &AppState) -> StateView {
         effects: state.effects.clone(),
         active_effect: state.active_effect.clone(),
         status,
+        lepro,
         preview,
         positions,
         lights,
@@ -668,7 +742,7 @@ mod tests {
     fn spec(ip: &str, sku: &str) -> LightSpec {
         let razer = sku == "H6022";
         let id = format!("id-{ip}");
-        LightSpec { id, sku: sku.into(), ip: ip.into(), razer, segments: if razer { 15 } else { 1 } }
+        LightSpec { id, sku: sku.into(), ip: ip.into(), razer, segments: if razer { 15 } else { 1 }, cloud: false }
     }
 
     fn with_lights() -> AppState {
@@ -915,4 +989,10 @@ mod tests {
         assert_eq!(s.subnet, "10.1.1.0/24");
         assert!(view(&s).scanning);
     }
+}
+
+/// Removes the saved Lepro password for the remembered account. The login stays until the app closes.
+pub fn lepro_forget_password(state: &mut AppState) -> Result<(), String> {
+    let account = state.lepro_settings.account.clone();
+    crate::secrets::set(&crate::secrets::lepro_password(&account), "")
 }

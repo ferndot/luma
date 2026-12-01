@@ -4,11 +4,16 @@ use std::time::Duration;
 use luma_core::{app, patterns};
 
 use luma_govee::{capability, lan, razer_light::RazerLight, whole_light::WholeLight};
+use luma_lepro::{cloud, light};
+use std::path::PathBuf;
 use luma_core::domain::LightPort;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  luma discover [subnet-prefix]\n  luma lights [subnet-prefix]\n  luma probe <ip> <segments> [seconds]\n  luma pattern <ip> <sku> <solid|chase|breathe|rainbow> [seconds]\n  luma show <solid|chase|breathe|rainbow> <seconds> <ip:sku>..."
+        "usage:\n  luma discover [subnet-prefix]\n  luma lights [subnet-prefix]\n  luma probe <ip> <segments> [seconds]\n  luma pattern <ip> <sku> <solid|chase|breathe|rainbow> [seconds]\n  luma show <solid|chase|breathe|rainbow> <seconds> <ip:sku>...
+  luma lepro-devices
+  luma lepro-pattern <device-id> <solid|chase|breathe|rainbow> [seconds]
+  (lepro: LEPRO_ACCOUNT, LEPRO_PASSWORD, LEPRO_REGION=na, LEPRO_CERT_DIR=lepro-certs)"
     );
     std::process::exit(2);
 }
@@ -98,6 +103,33 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        Some("lepro-devices") => {
+            let (session, _, _) = lepro_session();
+            for d in cloud::devices(&session).unwrap_or_else(|e| fail(e)) {
+                println!("{}  {}  {}", d.did, d.series, d.name);
+            }
+        }
+        Some("lepro-pattern") if args.len() >= 3 => {
+            let secs: u64 = args.get(3).map(|s| s.parse().unwrap_or_else(|_| usage())).unwrap_or(10);
+            let (session, account, cert_dir) = lepro_session();
+            let devices = cloud::devices(&session).unwrap_or_else(|e| fail(e));
+            let dev = devices.iter().find(|d| d.did == args[1]).unwrap_or_else(|| fail(format!("no device {}", args[1])));
+            let hub = light::Hub::connect(&session, &account, &cert_dir).unwrap_or_else(|e| fail(e));
+            let mut lamp = hub.lamp(&dev.did, &dev.series).unwrap_or_else(|e| fail(e));
+            app::play(&mut lamp, pattern_named(&args[2]), secs).unwrap_or_else(|e| fail(e));
+        }
         _ => usage(),
     }
+}
+
+/// Logs in with the LEPRO_* environment variables and refreshes the certificates in LEPRO_CERT_DIR.
+fn lepro_session() -> (cloud::Session, String, PathBuf) {
+    let var = |k: &str| env::var(k).unwrap_or_else(|_| fail(format!("set {k}")));
+    let account = var("LEPRO_ACCOUNT");
+    let password = var("LEPRO_PASSWORD");
+    let region = env::var("LEPRO_REGION").unwrap_or_else(|_| "na".to_string());
+    let cert_dir = PathBuf::from(env::var("LEPRO_CERT_DIR").unwrap_or_else(|_| "lepro-certs".to_string()));
+    let session = cloud::login(&account, &password, &region).unwrap_or_else(|e| fail(e));
+    cloud::fetch_certs(&session, &cert_dir).unwrap_or_else(|e| fail(e));
+    (session, account, cert_dir)
 }

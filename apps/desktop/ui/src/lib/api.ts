@@ -68,6 +68,10 @@ export function swatch(e: Effect): string {
   }
 }
 
+export type LeproSettings = { account: string; region: string }
+
+export type LeproView = { connected: boolean; settings: LeproSettings; password_saved: boolean }
+
 export type AppState = {
   running: boolean
   effects: NamedEffect[]
@@ -79,6 +83,7 @@ export type AppState = {
   key_status: string
   groups: Group[]
   status: string
+  lepro: LeproView
   preview: Rgb[]
   positions: [number, number][]
   lights: Light[]
@@ -99,6 +104,10 @@ export function iconEffect(e: Effect, library: NamedEffect[]): Effect {
   const first = library.find((x) => x.id === e.steps[0]?.effect)?.effect
   return first && first.kind !== 'sequence' ? first : { kind: 'solid', color: [0, 0, 0] }
 }
+// Logs in to Lepro and adds its B-series lamps; resolves to how many were added.
+export const leproLogin = (account: string, password: string, region: string) =>
+  invoke<number>('lepro_login', { account, password, region })
+export const leproForgetPassword = () => invoke<void>('lepro_forget_password')
 export const findLights = () => invoke<void>('find_lights')
 export const addSubnet = (subnet: string) => invoke<void>('add_subnet', { subnet })
 export const removeSubnet = (subnet: string) => invoke<void>('remove_subnet', { subnet })

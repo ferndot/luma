@@ -1,4 +1,5 @@
 mod logic;
+mod secrets;
 
 use logic::{AppState, StateView};
 use std::sync::{Mutex, MutexGuard};
@@ -82,7 +83,7 @@ fn delete_group(app: State<'_, Shared>, id: String) -> Result<(), String> {
 #[tauri::command]
 fn set_api_key(app: State<'_, Shared>, key: String) -> Result<(), String> {
     let mut s = lock(&app)?;
-    logic::set_api_key(&mut s, &key);
+    logic::set_api_key(&mut s, &key)?;
     logic::save_state(&s);
     Ok(())
 }
@@ -139,6 +140,20 @@ fn preview_many(requests: Vec<logic::PreviewRequest>, t: f64) -> Vec<Vec<[u8; 3]
     requests.iter().map(|r| logic::preview(&r.effect, t, r.cols, r.rows)).collect()
 }
 
+/// Logs in to Lepro and adds the account's lamps. Returns how many lamps were found.
+#[tauri::command]
+fn lepro_login(app: State<'_, Shared>, account: String, password: String, region: String) -> Result<usize, String> {
+    let mut s = lock(&app)?;
+    logic::lepro_login(&mut s, &account, &password, &region)
+}
+
+/// Removes the saved Lepro password from the credential store.
+#[tauri::command]
+fn lepro_forget_password(app: State<'_, Shared>) -> Result<(), String> {
+    let mut s = lock(&app)?;
+    logic::lepro_forget_password(&mut s)
+}
+
 #[tauri::command]
 fn find_lights(app: State<'_, Shared>) -> Result<(), String> {
     let mut s = lock(&app)?;
@@ -166,6 +181,8 @@ fn stop(app: State<'_, Shared>) -> Result<(), String> {
 }
 
 fn main() {
+    // Other crates here also use rustls, so set the default provider before any of them run.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tauri::Builder::default()
         .setup(|app| {
             // Lights and added subnets from earlier runs are kept in the app's data folder.
@@ -175,9 +192,10 @@ fn main() {
                 store_path,
                 remembered: saved.lights,
                 custom_subnets: saved.subnets,
-                api_key: saved.api_key,
+                api_key: secrets::get(secrets::GOVEE_KEY),
                 groups: saved.groups,
                 effects: logic::with_builtins(saved.effects),
+                lepro_settings: saved.lepro,
                 ..Default::default()
             };
             logic::begin_name_fetch(&mut state);
@@ -192,6 +210,8 @@ fn main() {
             play_effect,
             preview_many,
             find_lights,
+            lepro_login,
+            lepro_forget_password,
             add_subnet,
             remove_subnet,
             set_api_key,

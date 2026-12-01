@@ -21,6 +21,8 @@
     startGroup,
     deleteGroup,
     setApiKey,
+    leproLogin,
+    leproForgetPassword,
     stop,
     type AppState,
   } from './lib/api'
@@ -173,6 +175,21 @@
     return ok
   }
 
+  async function loginLepro(account: string, password: string, region: string): Promise<boolean> {
+    let count = 0
+    const ok = await run(async () => {
+      count = await leproLogin(account, password, region)
+    })
+    if (ok) toast(`Lepro: ${count} lamp(s) added`)
+    return ok
+  }
+
+  async function forgetLepro(): Promise<boolean> {
+    const ok = await run(() => leproForgetPassword())
+    if (ok) toast('Saved Lepro password removed')
+    return ok
+  }
+
   async function addNetwork(value: string): Promise<boolean> {
     const ok = await run(() => addSubnet(value))
     if (ok) run(() => findLights())
@@ -218,6 +235,9 @@
         subnets={st?.subnets ?? []}
         onadd={addNetwork}
         onremove={(s) => run(() => removeSubnet(s))}
+        lepro={st?.lepro ?? { connected: false, settings: { account: '', region: 'na' }, password_saved: false }}
+        onlepro={loginLepro}
+        onforget={forgetLepro}
       />
     {:else if openGroup}
       <GroupDetail

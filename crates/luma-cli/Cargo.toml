@@ -8,3 +8,4 @@ license = "MIT OR Apache-2.0"
 luma-core = { path = "../luma-core" }
 luma-audio = { path = "../luma-audio" }
 luma-govee = { path = "../luma-govee" }
+luma-lepro = { path = "../luma-lepro" }

@@ -1,0 +1,16 @@
+[package]
+name = "luma-lepro"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+luma-core = { path = "../luma-core" }
+serde_json = "1.0.154"
+ureq = { version = "3.5.1", features = ["json"] }
+rumqttc = { version = "0.25", features = ["use-rustls"] }
+rustls = "0.23"
+rustls-pki-types = "1"
+md-5 = "0.10"
+sha2 = "0.10.9"
+hex = "0.4.3"

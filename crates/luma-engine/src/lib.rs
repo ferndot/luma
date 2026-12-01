@@ -13,8 +13,14 @@ pub struct LightSpec {
     pub ip: String,
     pub razer: bool,
     pub segments: usize,
+    /// A Lepro lamp driven through the cloud hub. `id` is its device id and `ip` repeats it, as the unique key.
+    pub cloud: bool,
 }
 
+/// A Lepro lamp on the account's cloud connection, as a light spec.
+pub fn cloud_spec(did: &str, series: &str) -> LightSpec {
+    LightSpec { id: did.into(), sku: series.into(), ip: did.into(), razer: false, segments: 1, cloud: true }
+}
 
 /// Light specs from discovery JSON values (entries missing "ip" or "sku" are skipped).
 pub fn specs_from_discovery(found: &BTreeMap<String, Value>) -> Vec<LightSpec> {
@@ -29,6 +35,7 @@ pub fn specs_from_discovery(found: &BTreeMap<String, Value>) -> Vec<LightSpec> {
                 ip: ip.into(),
                 razer: cap.razer,
                 segments: cap.segments,
+                cloud: false,
             })
         })
         .collect()
@@ -62,7 +69,7 @@ mod tests {
 
     #[test]
     fn segments_spread_along_a_strip_and_sit_on_a_whole_light() {
-        let strip = LightSpec { id: "a".into(), sku: "H6022".into(), ip: "1.1.1.1".into(), razer: true, segments: 3 };
+        let strip = LightSpec { id: "a".into(), sku: "H6022".into(), ip: "1.1.1.1".into(), razer: true, segments: 3, cloud: false };
         let spots = segment_spots(&strip, (0.5, 0.2));
         assert_eq!(spots.len(), 3);
         assert!((spots[0].0 - 0.46).abs() < 1e-6 && (spots[2].0 - 0.54).abs() < 1e-6);
@@ -89,6 +96,7 @@ use luma_core::adapters::latency::{Delayed, measure};
 use luma_core::app::run_show;
 use luma_core::domain::{LightPort, latest};
 use luma_govee::{lan, razer_light::RazerLight, whole_light::WholeLight};
+pub use luma_lepro::light::Hub;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -168,7 +176,8 @@ impl Show {
     }
 
     /// Starts the show on the placed lights, in the order their segments run. Fails if there are none.
-    pub fn start(&self, placed: Vec<Placed>) -> Result<(), String> {
+    /// `lepro` is the account's cloud connection, needed only if a placed light is a Lepro lamp.
+    pub fn start(&self, placed: Vec<Placed>, lepro: Option<Arc<Hub>>) -> Result<(), String> {
         if placed.is_empty() {
             return Err("Select at least one light".into());
         }
@@ -176,7 +185,7 @@ impl Show {
         self.running.store(true, Ordering::SeqCst);
         let this = self.clone();
         std::thread::spawn(move || {
-            let r = engine_thread(placed, &this);
+            let r = engine_thread(placed, &this, lepro);
             *this.status.lock().unwrap() = r.err().unwrap_or_else(|| "Idle".into());
             this.running.store(false, Ordering::SeqCst);
         });
@@ -210,7 +219,11 @@ pub fn statuses(ips: &[String], wait: Duration) -> Result<BTreeMap<String, (bool
 }
 
 /// Turns a light off now. Strip lights go black and leave razer mode first.
-pub fn off(spec: &LightSpec) {
+pub fn off(spec: &LightSpec, lepro: Option<&Hub>) {
+    if spec.cloud {
+        cloud_show(spec, lepro, (0, 0, 0));
+        return;
+    }
     if spec.razer {
         let mut light = RazerLight::new(&spec.ip, spec.segments);
         let _ = light.show(&vec![(0, 0, 0); spec.segments]);
@@ -222,7 +235,12 @@ pub fn off(spec: &LightSpec) {
 }
 
 /// Puts a light back to the power and color it had before. `None` means it was unknown, so it is left off.
-pub fn restore(spec: &LightSpec, prior: Option<(bool, Rgb)>) {
+pub fn restore(spec: &LightSpec, prior: Option<(bool, Rgb)>, lepro: Option<&Hub>) {
+    if spec.cloud {
+        // The cloud reports no prior state, so a Lepro lamp is left off unless it was known to be on.
+        cloud_show(spec, lepro, prior.filter(|p| p.0).map_or((0, 0, 0), |p| p.1));
+        return;
+    }
     if spec.razer {
         let _ = RazerLight::new(&spec.ip, spec.segments).close();
         std::thread::sleep(RAZER_SETTLE);
@@ -235,6 +253,13 @@ pub fn restore(spec: &LightSpec, prior: Option<(bool, Rgb)>) {
             let _ = lan::send(&spec.ip, &on);
         }
         _ => power_off(&spec.ip),
+    }
+}
+
+/// Sends one colour to a Lepro lamp through the hub. Does nothing without a connection.
+fn cloud_show(spec: &LightSpec, lepro: Option<&Hub>, color: Rgb) {
+    if let Some(Ok(mut lamp)) = lepro.map(|h| h.lamp(&spec.id, &spec.sku)) {
+        let _ = lamp.show(&[color]);
     }
 }
 
@@ -269,11 +294,17 @@ impl Lit {
 }
 
 /// Lights one device in a solid color, resending it while held, until `Lit::end`.
-pub fn light_up(spec: LightSpec, color: Rgb) -> Lit {
+pub fn light_up(spec: LightSpec, color: Rgb, lepro: Option<Arc<Hub>>) -> Lit {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let handle = std::thread::spawn(move || {
-        let mut light: Box<dyn LightPort> = if spec.razer {
+        let mut light: Box<dyn LightPort> = if spec.cloud {
+            match lepro.as_deref().map(|h| h.lamp(&spec.id, &spec.sku)) {
+                Some(Ok(lamp)) => Box::new(lamp),
+                Some(Err(e)) => return eprintln!("{e}"),
+                None => return eprintln!("Log in to Lepro first"),
+            }
+        } else if spec.razer {
             Box::new(RazerLight::new(&spec.ip, spec.segments))
         } else {
             Box::new(WholeLight::new(&spec.ip))
@@ -313,22 +344,27 @@ pub fn segment_spots(spec: &LightSpec, at: (f32, f32)) -> Vec<(f32, f32)> {
         .collect()
 }
 
-fn engine_thread(placed: Vec<Placed>, show: &Show) -> Result<(), String> {
+fn engine_thread(placed: Vec<Placed>, show: &Show, lepro: Option<Arc<Hub>>) -> Result<(), String> {
     let specs: Vec<LightSpec> = placed.iter().map(|p| p.spec.clone()).collect();
     let spots: Vec<(f32, f32)> = placed.iter().flat_map(|p| segment_spots(&p.spec, p.at)).collect();
     *show.positions.lock().unwrap() = spots.clone();
-    // Power every light on at once so one that was off shows the show; turning on a lit light is a no-op.
+    // Power every LAN light on at once so one that was off shows the show; turning on a lit light is a no-op.
+    // Cloud lamps turn on with their first colour.
     let on = json!({ "msg": { "cmd": "turn", "data": { "value": 1 } } });
+    let lan_specs: Vec<&LightSpec> = specs.iter().filter(|sp| !sp.cloud).collect();
     let sent: Vec<std::io::Result<()>> = std::thread::scope(|s| {
-        let handles: Vec<_> = specs.iter().map(|sp| s.spawn(|| lan::send(&sp.ip, &on))).collect();
+        let handles: Vec<_> = lan_specs.iter().map(|sp| s.spawn(|| lan::send(&sp.ip, &on))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(std::io::Error::other("power-on thread panicked")))).collect()
     });
     for r in sent {
         r.map_err(|e| e.to_string())?;
     }
-    // Ping every light at once; each ping takes up to four seconds.
+    // Ping every LAN light at once; each ping takes up to four seconds. Cloud lamps have no ping.
     let lats: Vec<Duration> = std::thread::scope(|s| {
-        let handles: Vec<_> = specs.iter().map(|sp| s.spawn(|| measure(&sp.ip))).collect();
+        let handles: Vec<_> = specs
+            .iter()
+            .map(|sp| s.spawn(|| if sp.cloud { Ok(Duration::ZERO) } else { measure(&sp.ip) }))
+            .collect();
         handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|_| Err("latency thread panicked".to_string())))
@@ -336,7 +372,9 @@ fn engine_thread(placed: Vec<Placed>, show: &Show) -> Result<(), String> {
     })?;
     let mut lights: Vec<Box<dyn LightPort>> = Vec::new();
     for (s, lat) in specs.iter().zip(lats) {
-        let light: Box<dyn LightPort> = if s.razer {
+        let light: Box<dyn LightPort> = if s.cloud {
+            Box::new(lepro.as_deref().ok_or("Log in to Lepro first")?.lamp(&s.id, &s.sku)?)
+        } else if s.razer {
             Box::new(RazerLight::new(&s.ip, s.segments))
         } else {
             Box::new(WholeLight::new(&s.ip))
